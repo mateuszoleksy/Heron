@@ -25,6 +25,7 @@ func main() {
 		cgroupRoot = flag.String("cgroup-root", "/host/sys/fs/cgroup", "host cgroup v2 mount")
 		interval   = flag.Duration("interval", time.Second, "flow export interval")
 		node       = flag.String("node", os.Getenv("NODE_NAME"), "node name (defaults to $NODE_NAME)")
+		dns        = flag.Bool("dns", true, "parse DNS lookups made by pods (names, result codes, latency)")
 	)
 	flag.Parse()
 	if *node == "" {
@@ -34,7 +35,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	collector, err := agent.NewCollector(*cgroupRoot)
+	collector, err := agent.NewCollector(*cgroupRoot, agent.Options{DNS: *dns})
 	if err != nil {
 		slog.Error("start collector", "err", err)
 		os.Exit(1)

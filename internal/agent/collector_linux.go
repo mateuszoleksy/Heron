@@ -3,7 +3,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 
@@ -29,20 +32,40 @@ type Collector struct {
 	objs       heronObjects
 	links      []link.Link
 
+	dns       *dnsTracker
+	dnsReader *ringbuf.Reader
+
 	podCgroups map[uint64]string         // cgroup id -> pod UID
 	prev       map[heronFlowKey]snapshot // last cumulative values seen
 }
 
-func NewCollector(cgroupRoot string) (*Collector, error) {
+// Options configure what the collector captures.
+type Options struct {
+	DNS bool // parse DNS lookups (copies DNS messages, never other payloads)
+}
+
+func NewCollector(cgroupRoot string, opts Options) (*Collector, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock: %w", err)
 	}
 	c := &Collector{
 		cgroupRoot: cgroupRoot,
+		dns:        newDNSTracker(),
 		podCgroups: map[uint64]string{},
 		prev:       map[heronFlowKey]snapshot{},
 	}
-	if err := loadHeronObjects(&c.objs, nil); err != nil {
+	spec, err := loadHeron()
+	if err != nil {
+		return nil, fmt.Errorf("load bpf spec: %w", err)
+	}
+	var captureDNS uint8
+	if opts.DNS {
+		captureDNS = 1
+	}
+	if err := spec.Variables[heronVarCaptureDns].Set(captureDNS); err != nil {
+		return nil, fmt.Errorf("set capture_dns: %w", err)
+	}
+	if err := spec.LoadAndAssign(&c.objs, nil); err != nil {
 		var verr *ebpf.VerifierError
 		if errors.As(err, &verr) {
 			return nil, fmt.Errorf("load bpf objects: %+v", verr)
@@ -63,10 +86,41 @@ func NewCollector(cgroupRoot string) (*Collector, error) {
 		}
 		c.links = append(c.links, l)
 	}
+	if c.dnsReader, err = ringbuf.NewReader(c.objs.DnsEvents); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("open dns ring buffer: %w", err)
+	}
 	return c, nil
 }
 
+// readDNS drains the DNS ring buffer until the reader is closed.
+func (c *Collector) readDNS() {
+	var ev heronDnsEvent
+	for {
+		rec, err := c.dnsReader.Read()
+		if err != nil {
+			if !errors.Is(err, ringbuf.ErrClosed) {
+				slog.Warn("dns ring buffer", "err", err)
+			}
+			return
+		}
+		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &ev); err != nil {
+			continue
+		}
+		n := min(int(ev.Len), len(ev.Data))
+		c.dns.handle(dnsEvent{
+			key:    toKey(ev.Key),
+			tsNs:   ev.TsNs,
+			egress: ev.Egress == 1,
+			data:   append([]byte(nil), ev.Data[:n]...),
+		})
+	}
+}
+
 func (c *Collector) Close() error {
+	if c.dnsReader != nil {
+		c.dnsReader.Close()
+	}
 	for _, l := range c.links {
 		l.Close()
 	}
@@ -78,6 +132,7 @@ func (c *Collector) Run(ctx context.Context, node string, interval time.Duration
 	if err := c.syncCgroups(); err != nil {
 		slog.Warn("initial cgroup scan failed", "err", err)
 	}
+	go c.readDNS()
 	syncT := time.NewTicker(cgroupSyncInterval)
 	pollT := time.NewTicker(interval)
 	defer syncT.Stop()
@@ -182,6 +237,7 @@ func (c *Collector) sweepConnects(now uint64) map[heronFlowKey]uint32 {
 func (c *Collector) poll() []*heronv1.Flow {
 	now := monotonicNow()
 	timeouts := c.sweepConnects(now)
+	dns := c.dns.flush(now)
 	var (
 		key   heronFlowKey
 		val   heronFlowStats
@@ -202,10 +258,15 @@ func (c *Collector) poll() []*heronv1.Flow {
 		if now > val.LastSeenNs && now-val.LastSeenNs > uint64(flowIdleTimeout) {
 			stale = append(stale, key)
 		}
-		if d.zero() {
+		k := toKey(key)
+		lookups := dns[k]
+		delete(dns, k)
+		if d.zero() && len(lookups) == 0 {
 			continue
 		}
-		flows = append(flows, toFlow(toKey(key), d, cur.SrttUs, c.podCgroups[key.CgroupId]))
+		f := toFlow(k, d, cur.SrttUs, c.podCgroups[key.CgroupId])
+		f.Dns = lookups
+		flows = append(flows, f)
 	}
 	if err := it.Err(); err != nil {
 		slog.Warn("iterate flows", "err", err)
@@ -213,6 +274,12 @@ func (c *Collector) poll() []*heronv1.Flow {
 	// Timeouts for connects whose flow entry is already gone.
 	for k, n := range timeouts {
 		flows = append(flows, toFlow(toKey(k), delta{Timeouts: n}, 0, c.podCgroups[k.CgroupId]))
+	}
+	// DNS timeouts can outlive the flow entry too.
+	for k, lookups := range dns {
+		f := toFlow(k, delta{}, 0, c.podCgroups[k.CgroupID])
+		f.Dns = lookups
+		flows = append(flows, f)
 	}
 	for _, k := range stale {
 		_ = c.objs.Flows.Delete(k)

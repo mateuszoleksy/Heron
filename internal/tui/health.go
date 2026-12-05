@@ -79,6 +79,16 @@ func assess(w sample, srttUs uint32, peer heronv1.EndpointKind) Health {
 		h.raise(LevelWarn, fmt.Sprintf("%d resets", other))
 	}
 
+	if w.dnsFail > 0 {
+		h.raise(LevelBad, fmt.Sprintf("%d dns failures", w.dnsFail))
+	}
+	if w.dnsTimeouts > 0 {
+		h.raise(LevelBad, fmt.Sprintf("%d dns timeouts", w.dnsTimeouts))
+	}
+	if w.dnsNX > 0 {
+		h.raise(LevelWarn, fmt.Sprintf("%d NXDOMAIN", w.dnsNX))
+	}
+
 	rtt := time.Duration(srttUs) * time.Microsecond
 	rttLimit, connLimit := 50*time.Millisecond, 200*time.Millisecond
 	if external {
@@ -96,5 +106,6 @@ func assess(w sample, srttUs uint32, peer heronv1.EndpointKind) Health {
 		h.Score += h.RetransPct * 10
 	}
 	h.Score += float64(w.refused+w.timeouts)*25 + float64(h.Resets)*2 + float64(rtt.Milliseconds())/10
+	h.Score += float64(w.dnsFail+w.dnsTimeouts)*25 + float64(w.dnsNX)*5
 	return h
 }

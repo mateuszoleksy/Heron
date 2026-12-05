@@ -15,6 +15,7 @@ const (
 	viewFlows viewKind = iota
 	viewServices
 	viewProblems
+	viewDNS
 )
 
 func (v viewKind) String() string {
@@ -23,6 +24,8 @@ func (v viewKind) String() string {
 		return "services"
 	case viewProblems:
 		return "problems"
+	case viewDNS:
+		return "dns"
 	}
 	return "flows"
 }

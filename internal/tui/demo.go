@@ -2,11 +2,14 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	heronv1 "github.com/mateuszoleksy/heron/gen/heron/v1"
+	"github.com/mateuszoleksy/heron/internal/kube"
 )
 
 // DemoSource emits synthetic traffic for a small shop-like app, with a few
@@ -160,7 +163,79 @@ func demoBatch(phase float64) []*heronv1.Flow {
 		}
 		flows = append(flows, f)
 	}
+	for _, f := range flows {
+		if f.Protocol == udp && f.Remote.Port == 53 {
+			f.Dns = demoLookups(f.Local.Name)
+		}
+	}
 	return flows
+}
+
+type demoLookup struct {
+	name, qtype           string
+	qps                   float64
+	latMs                 float64
+	nx, servfail, timeout float64 // probability per query
+	searchMiss            bool    // expected ndots:5 expansion
+}
+
+// What each demo pod resolves. payments-api shows the usual ndots:5 search
+// expansions (expected NXDOMAIN), one lookup for a Service that doesn't exist
+// (real NXDOMAIN), and coredns has a flaky upstream.
+var demoDNSLookups = map[string][]demoLookup{
+	frontend: {
+		{name: "cart.shop.svc.cluster.local", qtype: "A", qps: 2, latMs: 0.4},
+		{name: "catalog.shop.svc.cluster.local", qtype: "A", qps: 1.5, latMs: 0.5},
+		{name: "catalog.shop.svc.cluster.local", qtype: "AAAA", qps: 1.5, latMs: 0.5},
+	},
+	cartA:    {{name: "redis.shop.svc.cluster.local", qtype: "A", qps: 1, latMs: 0.3}},
+	checkout: {{name: "payments-api.payments.svc.cluster.local", qtype: "A", qps: 0.5, latMs: 0.6}},
+	payAPI: {
+		{name: "postgres.payments.svc.cluster.local", qtype: "A", qps: 0.5, latMs: 0.4},
+		{name: "api.stripe.com.payments.svc.cluster.local", qtype: "A", qps: 0.3, latMs: 0.4, nx: 1, searchMiss: true},
+		{name: "api.stripe.com.svc.cluster.local", qtype: "A", qps: 0.3, latMs: 0.4, nx: 1, searchMiss: true},
+		{name: "api.stripe.com.cluster.local", qtype: "A", qps: 0.3, latMs: 0.4, nx: 1, searchMiss: true},
+		{name: "api.stripe.com", qtype: "A", qps: 0.3, latMs: 24},
+		{name: "payments-db.payments.svc.cluster.local", qtype: "A", qps: 0.2, latMs: 0.5, nx: 1},
+	},
+	coredns: {
+		{name: "api.stripe.com", qtype: "A", qps: 0.3, latMs: 22},
+		{name: "flaky.partner.example", qtype: "A", qps: 0.5, latMs: 140, servfail: 0.3, timeout: 0.1},
+	},
+}
+
+func demoLookups(pod string) []*heronv1.DNSStat {
+	var out []*heronv1.DNSStat
+	for _, l := range demoDNSLookups[pod] {
+		st := &heronv1.DNSStat{Name: l.name, Qtype: l.qtype, SearchMiss: l.searchMiss, LatencyBuckets: make([]uint32, dnsBuckets)}
+		for q := events(l.qps); q > 0; q-- {
+			st.Queries++
+			r := rand.Float64()
+			switch {
+			case r < l.timeout:
+				st.Timeouts++
+				continue
+			case r < l.timeout+l.servfail:
+				st.Servfail++
+			case rand.Float64() < l.nx:
+				st.Nxdomain++
+			default:
+				st.Noerror++
+			}
+			lat := time.Duration(l.latMs * (0.6 + 0.8*rand.Float64()) * float64(time.Millisecond))
+			st.LatencyNsSum += uint64(lat)
+			st.LatencyNsMax = max(st.LatencyNsMax, uint64(lat))
+			i := 0
+			for i < len(dnsBucketBounds) && lat > dnsBucketBounds[i] {
+				i++
+			}
+			st.LatencyBuckets[i]++
+		}
+		if st.Queries > 0 {
+			out = append(out, st)
+		}
+	}
+	return out
 }
 
 // events returns a whole number of events whose expected value is mean.
@@ -203,4 +278,120 @@ func demoFlow(e demoEdge, phase float64) *heronv1.Flow {
 		f.ResetsReceived += refused
 	}
 	return f
+}
+
+// DemoInspector answers describe/yaml/logs with plausible text. The
+// not-ready cart backend is stuck pulling an image tag that doesn't exist.
+type DemoInspector struct{}
+
+const brokenDemoPod = "cart-6b7f8-w4m1s"
+
+func demoImage(name string) string {
+	if name == brokenDemoPod {
+		return "ghcr.io/acme/cart:v2.4.0-rc1"
+	}
+	return "ghcr.io/acme/" + strings.SplitN(name, "-", 2)[0] + ":v2.3.0"
+}
+
+func (DemoInspector) Describe(_ context.Context, ref kube.Ref) (string, error) {
+	if !isPod(ref) {
+		return fmt.Sprintf(`Name:              %s
+Namespace:         %s
+Labels:            app=%s
+Annotations:       <none>
+Selector:          app=%s
+Type:              ClusterIP
+IP:                10.96.12.10
+Port:              http  8080/TCP
+TargetPort:        8080/TCP
+Events:            <none>
+`, ref.Name, ref.Namespace, ref.Name, ref.Name), nil
+	}
+	app := strings.SplitN(ref.Name, "-", 2)[0]
+	image := demoImage(ref.Name)
+	state := `    State:          Running
+      Started:      Fri, 05 Dec 2026 09:12:44 +0100
+    Ready:          True`
+	events := `  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  3h    default-scheduler  Successfully assigned ` + ref.Namespace + "/" + ref.Name + ` to worker-1
+  Normal  Pulled     3h    kubelet            Container image "` + image + `" already present on machine
+  Normal  Started    3h    kubelet            Started container ` + app
+	status := "Running"
+	if ref.Name == brokenDemoPod {
+		status = "Pending"
+		state = `    State:          Waiting
+      Reason:       ImagePullBackOff
+    Ready:          False`
+		events = `  Type     Reason     Age                 From               Message
+  ----     ------     ----                ----               -------
+  Normal   Scheduled  7m                  default-scheduler  Successfully assigned shop/` + ref.Name + ` to worker-3
+  Normal   Pulling    5m (x6 over 7m)     kubelet            Pulling image "` + image + `"
+  Warning  Failed     5m (x6 over 7m)     kubelet            Failed to pull image "` + image + `": rpc error: code = NotFound desc = failed to pull and unpack image "` + image + `": not found
+  Warning  Failed     5m (x6 over 7m)     kubelet            Error: ErrImagePull
+  Normal   BackOff    12s (x27 over 7m)   kubelet            Back-off pulling image "` + image + `"
+  Warning  Failed     12s (x27 over 7m)   kubelet            Error: ImagePullBackOff`
+	}
+	return fmt.Sprintf(`Name:             %s
+Namespace:        %s
+Priority:         0
+Service Account:  default
+Node:             worker-3/192.168.5.13
+Labels:           app=%s
+Status:           %s
+IP:               10.42.2.31
+Containers:
+  %s:
+    Image:          %s
+    Port:           8080/TCP
+%s
+    Restart Count:  0
+Conditions:
+  Type              Status
+  PodScheduled      True
+  Ready             %v
+Events:
+%s
+`, ref.Name, ref.Namespace, app, status, app, image, state, ref.Name != brokenDemoPod, events), nil
+}
+
+func (DemoInspector) YAML(_ context.Context, ref kube.Ref) (string, error) {
+	kind, apiVersion := "Service", "v1"
+	if isPod(ref) {
+		kind = "Pod"
+	}
+	return fmt.Sprintf(`apiVersion: %s
+kind: %s
+metadata:
+  name: %s
+  namespace: %s
+  labels:
+    app: %s
+spec:
+  containers:
+  - name: %s
+    image: %s
+    ports:
+    - containerPort: 8080
+`, apiVersion, kind, ref.Name, ref.Namespace, strings.SplitN(ref.Name, "-", 2)[0], strings.SplitN(ref.Name, "-", 2)[0], demoImage(ref.Name)), nil
+}
+
+func (DemoInspector) Logs(_ context.Context, ns, pod string, tail int64) (string, error) {
+	if pod == brokenDemoPod {
+		return "", fmt.Errorf(`container "cart" in pod %q is waiting to start: trying and failing to pull image`, pod)
+	}
+	now := time.Now()
+	var b strings.Builder
+	for i := int(tail) - 1; i >= 0; i-- {
+		t := now.Add(-time.Duration(i) * 500 * time.Millisecond).Format(time.RFC3339)
+		switch {
+		case i%37 == 5:
+			fmt.Fprintf(&b, "%s WARN  upstream slow: redis.%s.svc.cluster.local:6379 took 180ms\n", t, ns)
+		case i%53 == 11:
+			fmt.Fprintf(&b, "%s ERROR request failed: dial tcp 10.96.40.2:8443: connect: connection refused\n", t)
+		default:
+			fmt.Fprintf(&b, "%s INFO  GET /api/items/%d 200 %dms\n", t, 1000+i, 3+i%17)
+		}
+	}
+	return b.String(), nil
 }

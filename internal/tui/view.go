@@ -23,7 +23,7 @@ const (
 // detailShown reports whether the detail overlay is drawn. It floats over
 // the table, so it needs the table to be comfortably taller than itself.
 func (m *Model) detailShown() bool {
-	return m.detail && !m.help && m.table.height >= detailHeight+4
+	return m.detail && !m.help && m.viewer == nil && m.table.height >= detailHeight+4
 }
 
 // layout sizes the table to the terminal.
@@ -32,8 +32,11 @@ func (m *Model) layout() {
 		return
 	}
 	cols := flowColumns
-	if m.nav.view == viewServices {
+	switch m.nav.view {
+	case viewServices:
 		cols = serviceColumns
+	case viewDNS:
+		cols = dnsColumns
 	}
 	m.table.SetColumns(cols)
 	// The table always gets the full height; the detail pane is an overlay.
@@ -80,6 +83,9 @@ func (m Model) viewHeader() string {
 	if m.status.Connected {
 		hub = sOK.Render("●") + " " + sText.Render(m.status.Message) +
 			sMuted.Render(fmt.Sprintf(" · %d/%d agents", m.status.Agents, m.status.AgentsAll))
+		if m.status.Warning != "" {
+			hub = sWarn.Render("▲") + " " + sText.Render(m.status.Message) + " " + sWarn.UnsetBold().Render(m.status.Warning)
+		}
 	}
 
 	health := sOK.Render("● healthy")
@@ -127,8 +133,11 @@ func (m Model) boxTitle() string {
 		t += sWarn.Render("/" + m.nav.filter + " ")
 	}
 	n := len(m.flowRows)
-	if m.nav.view == viewServices {
+	switch m.nav.view {
+	case viewServices:
 		n = len(m.svcRows)
+	case viewDNS:
+		n = len(m.dnsRows)
 	}
 	t += sText.Render(fmt.Sprintf("[%d] ", n))
 	if m.paused {
@@ -169,11 +178,14 @@ func (m Model) viewBox() string {
 	if m.help {
 		right = ""
 	}
-	body := m.table.View()
-	if m.help {
+	body, title := m.table.View(), m.boxTitle()
+	switch {
+	case m.viewer != nil:
+		body, title, right = m.viewViewer(), m.viewerTitle(), m.viewerHints()
+	case m.help:
 		body = m.viewHelp()
 	}
-	return frameTop(m.width, m.boxTitle(), right) + "\n" + frame(m.width, body)
+	return frameTop(m.width, title, right) + "\n" + frame(m.width, body)
 }
 
 func (m Model) viewHelp() string {
@@ -181,8 +193,8 @@ func (m Model) viewHelp() string {
 		name string
 		keys [][2]string
 	}{
-		{"VIEWS", [][2]string{{":flows", "conversations"}, {":svc", "services"}, {":problems", "unhealthy only"}, {":ns <name>", "namespace"}, {":ns all", "all namespaces"}}},
-		{"DRILL DOWN", [][2]string{{"enter", "follow peer / service"}, {"esc", "back"}, {"d", "detail pane"}, {"/", "filter (live)"}}},
+		{"VIEWS", [][2]string{{":flows", "conversations"}, {":svc", "services"}, {":problems", "unhealthy only"}, {":dns", "DNS lookups"}, {":ns <name>", "namespace"}, {":ns all", "all namespaces"}, {":describe deploy/web", "any resource"}}},
+		{"DRILL DOWN", [][2]string{{"enter", "follow peer / service"}, {"esc", "back"}, {"d", "detail pane"}, {"D", "describe (kubectl)"}, {"y", "yaml"}, {"l", "logs (pods)"}, {"/", "filter (live)"}}},
 		{"SORT", [][2]string{{"T / R", "tx / rx rate"}, {"N", "name"}, {"H", "health"}, {"(again)", "reverse"}}},
 		{"GENERAL", [][2]string{{"j k ↑ ↓", "move"}, {"g G", "top / bottom"}, {"p", "pause"}, {"q  :q", "quit"}}},
 	}
@@ -211,6 +223,10 @@ func (m Model) viewDetail(width int) string {
 	case viewServices:
 		if s := m.selectedSvc(); s != nil {
 			title, lines = m.svcDetail(s)
+		}
+	case viewDNS:
+		if r := m.selectedDNS(); r != nil {
+			title, lines = m.dnsDetail(r, width)
 		}
 	default:
 		if r := m.selectedRow(); r != nil {
@@ -266,7 +282,56 @@ func (m Model) flowDetail(r *Row) (string, []string) {
 		healthLine(h),
 		"",
 	}
+	if r.Proto == 17 && r.Port == 53 {
+		return title, append(lines, m.topLookups(r)...)
+	}
 	return title, append(lines, m.peerSide(r)...)
+}
+
+// topLookups lists the busiest names a pod looked up over a DNS flow.
+func (m Model) topLookups(r *Row) []string {
+	var rows []*DNSRow
+	for _, d := range m.agg.DNSRows() {
+		if d.Namespace == r.Namespace && d.Pod == r.Pod && d.Server == r.Peer && d.ServerNs == r.PeerNs {
+			rows = append(rows, d)
+		}
+	}
+	if len(rows) == 0 {
+		return []string{sMuted.Render("lookups  none captured (agent started with --dns=false?)")}
+	}
+	sortDNS(rows, sortHealth, false) // problems first, then busiest
+	out := []string{sLabel.Render("lookups") + sMuted.Render(fmt.Sprintf("  %d names · :dns for all", len(rows)))}
+	for _, d := range rows[:min(3, len(rows))] {
+		w := d.window(healthWindow)
+		glyph, _ := levelGlyph(d.Health.Level)
+		p99, _ := w.p99()
+		name := d.Name
+		if d.SearchMiss {
+			name += sMuted.Render(" (search-path miss)")
+		}
+		out = append(out, fmt.Sprintf("  %s %-5s %s  %s", levelStyle(d.Health.Level).Render(glyph), d.QType, name,
+			sMuted.Render(fmt.Sprintf("%.1f q/s · avg %s · p99 %s", d.QRate, humanDur(w.avg()), p99))))
+	}
+	return out
+}
+
+func (m Model) dnsDetail(r *DNSRow, width int) (string, []string) {
+	title := sBrand.Render(" "+r.Name+" ") + sText.Render(r.QType+" via "+serverLabel(r.DNSKey)+" ")
+	w := r.window(healthWindow)
+	p99, _ := w.p99()
+	codes := fmt.Sprintf("NOERROR %d · NXDOMAIN %d · SERVFAIL %d · other %d · timeouts %d", w.noerror, w.nx, w.servfail, w.other, w.timeouts)
+	lines := []string{
+		kv("asked by", r.Namespace+"/"+r.Pod) + "   " + kv("rate", fmt.Sprintf("%.1f q/s", r.QRate)) +
+			" " + sWater.Render(sparkline(r.queriesSeries(), 30)),
+		kv("last 10s", fmt.Sprintf("%d queries", w.queries)) + "   " + sText.Render(codes),
+		kv("latency", "avg "+humanDur(w.avg())+" · p99 "+p99+" · max "+humanDur(time.Duration(w.latMax))),
+		latencyBars(w, width-4),
+		healthLine(r.Health),
+	}
+	if r.SearchMiss {
+		lines = append(lines, sMuted.Render("NXDOMAIN here is expected: with ndots:5 the resolver tries each search domain before the name itself."))
+	}
+	return title, lines
 }
 
 // peerSide shows the same conversation as seen from the other end.
@@ -479,9 +544,12 @@ func (m Model) viewBottom() string {
 	if m.flash != "" && m.now().Sub(m.flashAt) < flashTTL {
 		left += "  " + sWarn.Render(m.flash)
 	}
-	hints := []string{"enter follow", "esc back", "d detail", "/ filter", ": cmd", "? help"}
-	if m.nav.view == viewServices {
+	hints := []string{"enter follow", "esc back", "d detail", "D describe", "/ filter", ": cmd", "? help"}
+	switch m.nav.view {
+	case viewServices:
 		hints[0] = "enter open"
+	case viewDNS:
+		hints[0] = "enter pod"
 	}
 	var hs []string
 	for _, h := range hints {

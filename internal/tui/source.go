@@ -19,6 +19,7 @@ type Status struct {
 	Message   string
 	Agents    int // connected agents
 	AgentsAll int
+	Warning   string // e.g. agent pods that can't start
 }
 
 // Sink receives everything a Source produces.
@@ -36,11 +37,25 @@ type Source interface {
 // HubSource connects to heron-hub, either directly (Addr) or via a kube
 // port-forward, and reconnects on failure.
 type HubSource struct {
-	Kube      *kube.Client
-	Namespace string
-	Selector  string
-	Port      int
-	Addr      string // if set, skip port-forwarding
+	Kube          *kube.Client
+	Namespace     string
+	Selector      string
+	AgentSelector string // agent pods, checked for trouble (ImagePullBackOff, ...)
+	Port          int
+	Addr          string // if set, skip port-forwarding
+}
+
+// agentTrouble describes agent pods that aren't running, if any.
+func (s *HubSource) agentTrouble(ctx context.Context) string {
+	if s.Kube == nil || s.AgentSelector == "" {
+		return ""
+	}
+	trouble, err := s.Kube.PodTrouble(ctx, s.Namespace, s.AgentSelector)
+	if err != nil || len(trouble) == 0 {
+		return ""
+	}
+	msg := fmt.Sprintf("%d agent pod(s) not running — %s", len(trouble), trouble[0])
+	return msg
 }
 
 const retryDelay = 3 * time.Second
@@ -110,7 +125,7 @@ func (s *HubSource) poll(ctx context.Context, client heronv1.HubServiceClient, v
 	defer t.Stop()
 	for {
 		if resp, err := client.ListAgents(ctx, &heronv1.ListAgentsRequest{}); err == nil {
-			st := Status{Connected: true, Message: via, AgentsAll: len(resp.Agents)}
+			st := Status{Connected: true, Message: via, AgentsAll: len(resp.Agents), Warning: s.agentTrouble(ctx)}
 			for _, a := range resp.Agents {
 				if a.Connected {
 					st.Agents++

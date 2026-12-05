@@ -44,20 +44,23 @@ func run(kubeconfig, kubeContext, hubNs, hubSelector string, hubPort int, hubAdd
 	var (
 		src tui.Source
 		hdr tui.Header
+		dsc tui.Inspector
 	)
 	if demo {
 		src = tui.DemoSource{}
 		hdr = tui.Header{Context: "demo", Cluster: "synthetic"}
+		dsc = tui.DemoInspector{}
 	} else {
 		kc, err := kube.Load(kube.Options{Kubeconfig: kubeconfig, Context: kubeContext})
 		if err != nil {
 			return err
 		}
-		src = &tui.HubSource{Kube: kc, Namespace: hubNs, Selector: hubSelector, Port: hubPort, Addr: hubAddr}
+		src = &tui.HubSource{Kube: kc, Namespace: hubNs, Selector: hubSelector, AgentSelector: "app.kubernetes.io/name=heron-agent", Port: hubPort, Addr: hubAddr}
 		hdr = tui.Header{Context: kc.Context, Cluster: kc.Server}
+		dsc = kc
 	}
 
-	p := tea.NewProgram(tui.New(hdr), tea.WithAltScreen())
+	p := tea.NewProgram(tui.New(hdr).WithInspector(dsc), tea.WithAltScreen())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

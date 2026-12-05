@@ -29,6 +29,10 @@
 #define MAX_POD_CGROUPS 8192
 #define MAX_PENDING_CONNECTS 16384
 
+#define DNS_PORT 53
+#define DNS_CAPTURE 256 // header + question; answers are not needed
+#define UDP_HDR_LEN 8
+
 struct flow_key {
 	__u64 cgroup_id;       // local pod container cgroup
 	__u8 local_addr[16];   // IPv4-mapped IPv6
@@ -83,6 +87,28 @@ struct {
 	__type(key, struct flow_key);
 	__type(value, __u64);
 } syn_start SEC(".maps");
+
+// Set from userspace before load (--dns=false turns DNS capture off).
+const volatile __u8 capture_dns = 1;
+
+// A DNS message seen from the client side: a query leaving a pod or the
+// answer coming back. Parsed in userspace.
+struct dns_event {
+	struct flow_key key;
+	__u64 ts_ns;
+	__u16 len;     // bytes captured in data
+	__u8 egress;   // 1 = query out, 0 = response in
+	__u8 _pad[5];
+	__u8 data[DNS_CAPTURE];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} dns_events SEC(".maps");
+
+// Keeps dns_event in BTF so bpf2go can generate its Go type.
+const struct dns_event *unused_dns_event __attribute__((unused));
 
 static __always_inline void ipv4_mapped(__u8 dst[16], __u32 addr)
 {
@@ -151,6 +177,32 @@ static __always_inline void tcp_flags(struct flow_key *key, struct flow_stats *s
 			bpf_map_delete_elem(&syn_start, key);
 		}
 	}
+}
+
+static __always_inline void capture_dns_msg(struct __sk_buff *skb, struct flow_key *key,
+					    __u32 l4_off, int egress, __u64 now)
+{
+	__u32 off = l4_off + UDP_HDR_LEN;
+	if (skb->len <= off)
+		return;
+	__u32 n = skb->len - off;
+	if (n > DNS_CAPTURE)
+		n = DNS_CAPTURE;
+	if (n < 12) // shorter than a DNS header
+		return;
+
+	struct dns_event *e = bpf_ringbuf_reserve(&dns_events, sizeof(*e), 0);
+	if (!e)
+		return; // buffer full: drop rather than slow the packet path
+	if (bpf_skb_load_bytes(skb, off, e->data, n) < 0) {
+		bpf_ringbuf_discard(e, 0);
+		return;
+	}
+	__builtin_memcpy(&e->key, key, sizeof(*key));
+	e->ts_ns = now;
+	e->len = n;
+	e->egress = egress;
+	bpf_ringbuf_submit(e, 0);
 }
 
 static __always_inline int account(struct __sk_buff *skb, int egress)
@@ -253,6 +305,10 @@ static __always_inline int account(struct __sk_buff *skb, int egress)
 		tcp_flags(&key, st, flags, egress, now);
 		tcp_sock_sample(skb, st);
 	}
+	// remote_port is the server port in both directions, so this captures
+	// only the client side: our queries out and their answers in.
+	if (capture_dns && has_ports && key.proto == IPPROTO_UDP && key.remote_port == DNS_PORT)
+		capture_dns_msg(skb, &key, l4_off, egress, now);
 	return 1; // never drop: observe only
 }
 

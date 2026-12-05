@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +30,8 @@ type Client struct {
 	Clientset kubernetes.Interface
 	Context   string
 	Server    string
+
+	inspectState
 }
 
 func Load(o Options) (*Client, error) {
@@ -71,6 +74,9 @@ func (c *Client) PortForward(ctx context.Context, namespace, selector string, re
 		}
 	}
 	if pod == "" {
+		if trouble := podTrouble(pods.Items); len(trouble) > 0 {
+			return 0, "", nil, fmt.Errorf("hub pod %s/%s — :describe pod/%s/%s", namespace, trouble[0], namespace, strings.SplitN(trouble[0], ":", 2)[0])
+		}
 		return 0, "", nil, fmt.Errorf("no running pod matches %q in namespace %q (is Heron deployed?)", selector, namespace)
 	}
 

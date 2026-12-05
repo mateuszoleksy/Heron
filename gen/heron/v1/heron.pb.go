@@ -625,8 +625,10 @@ type Flow struct {
 	ConnectRefused      uint32 `protobuf:"varint,14,opt,name=connect_refused,json=connectRefused,proto3" json:"connect_refused,omitempty"`
 	ConnectTimeouts     uint32 `protobuf:"varint,15,opt,name=connect_timeouts,json=connectTimeouts,proto3" json:"connect_timeouts,omitempty"`
 	SrttUs              uint32 `protobuf:"varint,16,opt,name=srtt_us,json=srttUs,proto3" json:"srtt_us,omitempty"` // latest smoothed RTT (gauge, 0 = unknown)
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// DNS lookups made over this flow (client side), per name and type.
+	Dns           []*DNSStat `protobuf:"bytes,17,rep,name=dns,proto3" json:"dns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Flow) Reset() {
@@ -771,6 +773,149 @@ func (x *Flow) GetSrttUs() uint32 {
 	return 0
 }
 
+func (x *Flow) GetDns() []*DNSStat {
+	if x != nil {
+		return x.Dns
+	}
+	return nil
+}
+
+// DNSStat summarises one interval of lookups for one name and type.
+type DNSStat struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Name         string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Qtype        string                 `protobuf:"bytes,2,opt,name=qtype,proto3" json:"qtype,omitempty"` // "A", "AAAA", "SRV", ...
+	Queries      uint32                 `protobuf:"varint,3,opt,name=queries,proto3" json:"queries,omitempty"`
+	Noerror      uint32                 `protobuf:"varint,4,opt,name=noerror,proto3" json:"noerror,omitempty"`
+	Nxdomain     uint32                 `protobuf:"varint,5,opt,name=nxdomain,proto3" json:"nxdomain,omitempty"`
+	Servfail     uint32                 `protobuf:"varint,6,opt,name=servfail,proto3" json:"servfail,omitempty"`
+	OtherErrors  uint32                 `protobuf:"varint,7,opt,name=other_errors,json=otherErrors,proto3" json:"other_errors,omitempty"`      // REFUSED, FORMERR, ...
+	Timeouts     uint32                 `protobuf:"varint,8,opt,name=timeouts,proto3" json:"timeouts,omitempty"`                               // no answer within 5s
+	LatencyNsSum uint64                 `protobuf:"varint,9,opt,name=latency_ns_sum,json=latencyNsSum,proto3" json:"latency_ns_sum,omitempty"` // over answered queries
+	LatencyNsMax uint64                 `protobuf:"varint,10,opt,name=latency_ns_max,json=latencyNsMax,proto3" json:"latency_ns_max,omitempty"`
+	// Answered queries by latency: <=1ms, <=5ms, <=20ms, <=100ms, <=500ms, >500ms
+	LatencyBuckets []uint32 `protobuf:"varint,11,rep,packed,name=latency_buckets,json=latencyBuckets,proto3" json:"latency_buckets,omitempty"`
+	// NXDOMAIN here is an expected miss from the resolv.conf search path
+	// (e.g. api.example.com.shop.svc.cluster.local), not a failure.
+	SearchMiss    bool `protobuf:"varint,12,opt,name=search_miss,json=searchMiss,proto3" json:"search_miss,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DNSStat) Reset() {
+	*x = DNSStat{}
+	mi := &file_heron_v1_heron_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DNSStat) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DNSStat) ProtoMessage() {}
+
+func (x *DNSStat) ProtoReflect() protoreflect.Message {
+	mi := &file_heron_v1_heron_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DNSStat.ProtoReflect.Descriptor instead.
+func (*DNSStat) Descriptor() ([]byte, []int) {
+	return file_heron_v1_heron_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *DNSStat) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DNSStat) GetQtype() string {
+	if x != nil {
+		return x.Qtype
+	}
+	return ""
+}
+
+func (x *DNSStat) GetQueries() uint32 {
+	if x != nil {
+		return x.Queries
+	}
+	return 0
+}
+
+func (x *DNSStat) GetNoerror() uint32 {
+	if x != nil {
+		return x.Noerror
+	}
+	return 0
+}
+
+func (x *DNSStat) GetNxdomain() uint32 {
+	if x != nil {
+		return x.Nxdomain
+	}
+	return 0
+}
+
+func (x *DNSStat) GetServfail() uint32 {
+	if x != nil {
+		return x.Servfail
+	}
+	return 0
+}
+
+func (x *DNSStat) GetOtherErrors() uint32 {
+	if x != nil {
+		return x.OtherErrors
+	}
+	return 0
+}
+
+func (x *DNSStat) GetTimeouts() uint32 {
+	if x != nil {
+		return x.Timeouts
+	}
+	return 0
+}
+
+func (x *DNSStat) GetLatencyNsSum() uint64 {
+	if x != nil {
+		return x.LatencyNsSum
+	}
+	return 0
+}
+
+func (x *DNSStat) GetLatencyNsMax() uint64 {
+	if x != nil {
+		return x.LatencyNsMax
+	}
+	return 0
+}
+
+func (x *DNSStat) GetLatencyBuckets() []uint32 {
+	if x != nil {
+		return x.LatencyBuckets
+	}
+	return nil
+}
+
+func (x *DNSStat) GetSearchMiss() bool {
+	if x != nil {
+		return x.SearchMiss
+	}
+	return false
+}
+
 type FlowBatch struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Node              string                 `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
@@ -783,7 +928,7 @@ type FlowBatch struct {
 
 func (x *FlowBatch) Reset() {
 	*x = FlowBatch{}
-	mi := &file_heron_v1_heron_proto_msgTypes[11]
+	mi := &file_heron_v1_heron_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -795,7 +940,7 @@ func (x *FlowBatch) String() string {
 func (*FlowBatch) ProtoMessage() {}
 
 func (x *FlowBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_heron_v1_heron_proto_msgTypes[11]
+	mi := &file_heron_v1_heron_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -808,7 +953,7 @@ func (x *FlowBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlowBatch.ProtoReflect.Descriptor instead.
 func (*FlowBatch) Descriptor() ([]byte, []int) {
-	return file_heron_v1_heron_proto_rawDescGZIP(), []int{11}
+	return file_heron_v1_heron_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FlowBatch) GetNode() string {
@@ -877,7 +1022,7 @@ const file_heron_v1_heron_proto_rawDesc = "" +
 	"\x04kind\x18\x03 \x01(\x0e2\x16.heron.v1.EndpointKindR\x04kind\x12\x1c\n" +
 	"\tnamespace\x18\x04 \x01(\tR\tnamespace\x12\x12\n" +
 	"\x04name\x18\x05 \x01(\tR\x04name\x12\x17\n" +
-	"\apod_uid\x18\x06 \x01(\tR\x06podUid\"\xba\x04\n" +
+	"\apod_uid\x18\x06 \x01(\tR\x06podUid\"\xdf\x04\n" +
 	"\x04Flow\x12(\n" +
 	"\x05local\x18\x01 \x01(\v2\x12.heron.v1.EndpointR\x05local\x12*\n" +
 	"\x06remote\x18\x02 \x01(\v2\x12.heron.v1.EndpointR\x06remote\x12\x1a\n" +
@@ -898,7 +1043,23 @@ const file_heron_v1_heron_proto_rawDesc = "" +
 	"\x16connect_latency_ns_sum\x18\r \x01(\x04R\x13connectLatencyNsSum\x12'\n" +
 	"\x0fconnect_refused\x18\x0e \x01(\rR\x0econnectRefused\x12)\n" +
 	"\x10connect_timeouts\x18\x0f \x01(\rR\x0fconnectTimeouts\x12\x17\n" +
-	"\asrtt_us\x18\x10 \x01(\rR\x06srttUs\"\x9a\x01\n" +
+	"\asrtt_us\x18\x10 \x01(\rR\x06srttUs\x12#\n" +
+	"\x03dns\x18\x11 \x03(\v2\x11.heron.v1.DNSStatR\x03dns\"\xf4\x02\n" +
+	"\aDNSStat\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05qtype\x18\x02 \x01(\tR\x05qtype\x12\x18\n" +
+	"\aqueries\x18\x03 \x01(\rR\aqueries\x12\x18\n" +
+	"\anoerror\x18\x04 \x01(\rR\anoerror\x12\x1a\n" +
+	"\bnxdomain\x18\x05 \x01(\rR\bnxdomain\x12\x1a\n" +
+	"\bservfail\x18\x06 \x01(\rR\bservfail\x12!\n" +
+	"\fother_errors\x18\a \x01(\rR\votherErrors\x12\x1a\n" +
+	"\btimeouts\x18\b \x01(\rR\btimeouts\x12$\n" +
+	"\x0elatency_ns_sum\x18\t \x01(\x04R\flatencyNsSum\x12$\n" +
+	"\x0elatency_ns_max\x18\n" +
+	" \x01(\x04R\flatencyNsMax\x12'\n" +
+	"\x0flatency_buckets\x18\v \x03(\rR\x0elatencyBuckets\x12\x1f\n" +
+	"\vsearch_miss\x18\f \x01(\bR\n" +
+	"searchMiss\"\x9a\x01\n" +
 	"\tFlowBatch\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12.\n" +
 	"\x13timestamp_unix_nano\x18\x02 \x01(\x03R\x11timestampUnixNano\x12#\n" +
@@ -932,7 +1093,7 @@ func file_heron_v1_heron_proto_rawDescGZIP() []byte {
 }
 
 var file_heron_v1_heron_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_heron_v1_heron_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_heron_v1_heron_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_heron_v1_heron_proto_goTypes = []any{
 	(EndpointKind)(0),            // 0: heron.v1.EndpointKind
 	(*StreamFlowsRequest)(nil),   // 1: heron.v1.StreamFlowsRequest
@@ -946,7 +1107,8 @@ var file_heron_v1_heron_proto_goTypes = []any{
 	(*AgentStatus)(nil),          // 9: heron.v1.AgentStatus
 	(*Endpoint)(nil),             // 10: heron.v1.Endpoint
 	(*Flow)(nil),                 // 11: heron.v1.Flow
-	(*FlowBatch)(nil),            // 12: heron.v1.FlowBatch
+	(*DNSStat)(nil),              // 12: heron.v1.DNSStat
+	(*FlowBatch)(nil),            // 13: heron.v1.FlowBatch
 }
 var file_heron_v1_heron_proto_depIdxs = []int32{
 	9,  // 0: heron.v1.ListAgentsResponse.agents:type_name -> heron.v1.AgentStatus
@@ -955,20 +1117,21 @@ var file_heron_v1_heron_proto_depIdxs = []int32{
 	0,  // 3: heron.v1.Endpoint.kind:type_name -> heron.v1.EndpointKind
 	10, // 4: heron.v1.Flow.local:type_name -> heron.v1.Endpoint
 	10, // 5: heron.v1.Flow.remote:type_name -> heron.v1.Endpoint
-	11, // 6: heron.v1.FlowBatch.flows:type_name -> heron.v1.Flow
-	1,  // 7: heron.v1.AgentService.StreamFlows:input_type -> heron.v1.StreamFlowsRequest
-	2,  // 8: heron.v1.HubService.Subscribe:input_type -> heron.v1.SubscribeRequest
-	3,  // 9: heron.v1.HubService.ListAgents:input_type -> heron.v1.ListAgentsRequest
-	5,  // 10: heron.v1.HubService.ListServices:input_type -> heron.v1.ListServicesRequest
-	12, // 11: heron.v1.AgentService.StreamFlows:output_type -> heron.v1.FlowBatch
-	12, // 12: heron.v1.HubService.Subscribe:output_type -> heron.v1.FlowBatch
-	4,  // 13: heron.v1.HubService.ListAgents:output_type -> heron.v1.ListAgentsResponse
-	6,  // 14: heron.v1.HubService.ListServices:output_type -> heron.v1.ListServicesResponse
-	11, // [11:15] is the sub-list for method output_type
-	7,  // [7:11] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	12, // 6: heron.v1.Flow.dns:type_name -> heron.v1.DNSStat
+	11, // 7: heron.v1.FlowBatch.flows:type_name -> heron.v1.Flow
+	1,  // 8: heron.v1.AgentService.StreamFlows:input_type -> heron.v1.StreamFlowsRequest
+	2,  // 9: heron.v1.HubService.Subscribe:input_type -> heron.v1.SubscribeRequest
+	3,  // 10: heron.v1.HubService.ListAgents:input_type -> heron.v1.ListAgentsRequest
+	5,  // 11: heron.v1.HubService.ListServices:input_type -> heron.v1.ListServicesRequest
+	13, // 12: heron.v1.AgentService.StreamFlows:output_type -> heron.v1.FlowBatch
+	13, // 13: heron.v1.HubService.Subscribe:output_type -> heron.v1.FlowBatch
+	4,  // 14: heron.v1.HubService.ListAgents:output_type -> heron.v1.ListAgentsResponse
+	6,  // 15: heron.v1.HubService.ListServices:output_type -> heron.v1.ListServicesResponse
+	12, // [12:16] is the sub-list for method output_type
+	8,  // [8:12] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_heron_v1_heron_proto_init() }
@@ -982,7 +1145,7 @@ func file_heron_v1_heron_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_heron_v1_heron_proto_rawDesc), len(file_heron_v1_heron_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

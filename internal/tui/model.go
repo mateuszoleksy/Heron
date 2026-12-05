@@ -68,7 +68,11 @@ type Model struct {
 	// What the table currently shows.
 	flowRows []*Row
 	svcRows  []*svcRow
+	dnsRows  []*DNSRow
 	allRows  []*Row
+
+	inspector Inspector
+	viewer    *viewerState
 
 	width, height int
 	now           func() time.Time
@@ -123,11 +127,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.paused {
 			m.refresh()
 		}
-		return m, tick()
+		cmds := []tea.Cmd{tick()}
+		// Keep an open viewer fresh: watch a pod recover, follow logs.
+		if v := m.viewer; v != nil && !v.loading && m.now().Sub(v.fetchedAt) > v.action.refresh() {
+			cmds = append(cmds, m.fetchViewer())
+		}
+		return m, tea.Batch(cmds...)
+
+	case viewerMsg:
+		if v := m.viewer; v != nil && v.action == msg.action && v.ref == msg.ref {
+			v.loading, v.fetchedAt, v.err = false, m.now(), msg.err
+			if msg.err == nil {
+				v.lines = strings.Split(strings.TrimRight(msg.text, "\n"), "\n")
+			}
+		}
+		return m, nil
 
 	case tea.KeyMsg:
 		if m.mode != modeNormal {
 			return m.updateInput(msg)
+		}
+		if m.viewer != nil && msg.String() != ":" {
+			return m.updateViewer(msg)
+		}
+		// Fast typing, SSH and pastes can deliver several keys as one
+		// message (":dns"). Replay them one by one so ':' still opens the
+		// prompt and the rest is typed into it.
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 1 && !msg.Paste {
+			var cmds []tea.Cmd
+			var next tea.Model = m
+			for _, r := range msg.Runes {
+				var cmd tea.Cmd
+				next, cmd = next.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+				cmds = append(cmds, cmd)
+			}
+			return next, tea.Batch(cmds...)
 		}
 		return m.updateNormal(msg)
 	}
@@ -151,6 +185,12 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "d":
 		m.detail = !m.detail
 		m.layout()
+	case "D":
+		return m, m.openViewer(actDescribe, m.selectionRef())
+	case "y":
+		return m, m.openViewer(actYAML, m.selectionRef())
+	case "l":
+		return m, m.openViewer(actLogs, m.selectionRef())
 	case "p":
 		m.paused = !m.paused
 		if m.paused {
@@ -242,6 +282,20 @@ func (m Model) runCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.switchView(viewServices)
 	case "problems", "problem", "pr":
 		m.switchView(viewProblems)
+	case "dns":
+		m.switchView(viewDNS)
+	case "describe", "desc":
+		if ref, ok := m.commandRef(fields[1:]); ok {
+			return m, m.openViewer(actDescribe, ref)
+		}
+	case "yaml":
+		if ref, ok := m.commandRef(fields[1:]); ok {
+			return m, m.openViewer(actYAML, ref)
+		}
+	case "logs", "log":
+		if ref, ok := m.commandRef(fields[1:]); ok {
+			return m, m.openViewer(actLogs, ref)
+		}
 	case "help":
 		m.help = true
 	default:
@@ -259,6 +313,7 @@ func orAll(ns string) string {
 
 // switchView jumps to a top-level view and clears the drill-down history.
 func (m *Model) switchView(v viewKind) {
+	m.viewer = nil
 	m.stack = nil
 	m.nav = navState{view: v}
 	m.help = false
@@ -300,6 +355,13 @@ func (m *Model) follow() {
 	if m.nav.view == viewServices {
 		if s := m.selectedSvc(); s != nil {
 			m.goTo(navState{view: viewFlows, focus: focus{kind: focusSvc, ns: s.Ns, name: s.Name}})
+		}
+		return
+	}
+	if m.nav.view == viewDNS {
+		// From a lookup to the pod that made it.
+		if r := m.selectedDNS(); r != nil {
+			m.goTo(navState{view: viewFlows, focus: focus{kind: focusPod, ns: r.Namespace, name: r.Pod}})
 		}
 		return
 	}
@@ -381,6 +443,31 @@ func (m *Model) selectedRow() *Row {
 	return nil
 }
 
+func (m *Model) selectedDNS() *DNSRow {
+	r, ok := m.table.Selected()
+	if !ok {
+		return nil
+	}
+	for _, d := range m.dnsRows {
+		if d.DNSKey.String() == r.key {
+			return d
+		}
+	}
+	return nil
+}
+
+// dnsInScope applies the drill-down focus, or the namespace when not focused.
+func (m *Model) dnsInScope(r *DNSRow) bool {
+	f := m.nav.focus
+	switch f.kind {
+	case focusPod:
+		return r.Namespace == f.ns && r.Pod == f.name
+	case focusSvc:
+		return r.ServerKind == heronv1.EndpointKind_ENDPOINT_KIND_SERVICE && r.ServerNs == f.ns && r.Server == f.name
+	}
+	return m.namespace == "" || r.Namespace == m.namespace
+}
+
 func (m *Model) selectedSvc() *svcRow {
 	r, ok := m.table.Selected()
 	if !ok {
@@ -427,10 +514,22 @@ func matches(text, filter string) bool {
 func (m *Model) refresh() {
 	now := m.now()
 	m.allRows = m.agg.Rows()
-	m.flowRows, m.svcRows = nil, nil
+	m.flowRows, m.svcRows, m.dnsRows = nil, nil, nil
 	var trs []tableRow
 
 	switch m.nav.view {
+	case viewDNS:
+		m.table.empty = "no DNS lookups yet"
+		for _, r := range m.agg.DNSRows() {
+			if m.dnsInScope(r) && matches(dnsText(r), m.nav.filter) {
+				m.dnsRows = append(m.dnsRows, r)
+			}
+		}
+		sortDNS(m.dnsRows, m.sortBy, m.asc)
+		for _, r := range m.dnsRows {
+			trs = append(trs, dnsTableRow(r))
+		}
+
 	case viewServices:
 		m.table.empty = "no services yet"
 		for _, s := range buildServices(m.allRows, m.services) {

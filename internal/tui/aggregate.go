@@ -36,6 +36,10 @@ type sample struct {
 	rstSent, rstRecv            uint32
 	connects, refused, timeouts uint32
 	connNs                      uint64
+
+	// DNS lookups made over this conversation.
+	dnsQueries, dnsFail, dnsTimeouts uint32
+	dnsNX                            uint32 // excluding expected search-path misses
 }
 
 func (s *sample) addFlow(f *heronv1.Flow) {
@@ -49,6 +53,14 @@ func (s *sample) addFlow(f *heronv1.Flow) {
 	s.refused += f.ConnectRefused
 	s.timeouts += f.ConnectTimeouts
 	s.connNs += f.ConnectLatencyNsSum
+	for _, d := range f.Dns {
+		s.dnsQueries += d.Queries
+		s.dnsFail += d.Servfail + d.OtherErrors
+		s.dnsTimeouts += d.Timeouts
+		if !d.SearchMiss {
+			s.dnsNX += d.Nxdomain
+		}
+	}
 }
 
 func (s *sample) add(o sample) {
@@ -62,6 +74,10 @@ func (s *sample) add(o sample) {
 	s.refused += o.refused
 	s.timeouts += o.timeouts
 	s.connNs += o.connNs
+	s.dnsQueries += o.dnsQueries
+	s.dnsFail += o.dnsFail
+	s.dnsTimeouts += o.dnsTimeouts
+	s.dnsNX += o.dnsNX
 }
 
 type Row struct {
@@ -103,12 +119,36 @@ func sampleRx(s sample) uint64    { return s.rx }
 // rates, short history and health.
 type Aggregator struct {
 	rows     map[RowKey]*Row
+	dns      map[DNSKey]*DNSRow
 	lastTick time.Time
 	ttl      time.Duration
 }
 
 func NewAggregator(ttl time.Duration) *Aggregator {
-	return &Aggregator{rows: map[RowKey]*Row{}, ttl: ttl}
+	return &Aggregator{rows: map[RowKey]*Row{}, dns: map[DNSKey]*DNSRow{}, ttl: ttl}
+}
+
+func (a *Aggregator) addDNS(k RowKey, d *heronv1.DNSStat, now time.Time) {
+	dk := DNSKey{
+		Namespace: k.Namespace, Pod: k.Pod,
+		ServerKind: k.PeerKind, ServerNs: k.PeerNs, Server: k.Peer,
+		Name: d.Name, QType: d.Qtype,
+	}
+	r := a.dns[dk]
+	if r == nil {
+		r = &DNSRow{DNSKey: dk, SearchMiss: d.SearchMiss, FirstSeen: now}
+		a.dns[dk] = r
+	}
+	r.cur.add(dnsFromStat(d))
+	r.LastSeen = now
+}
+
+func (a *Aggregator) DNSRows() []*DNSRow {
+	out := make([]*DNSRow, 0, len(a.dns))
+	for _, r := range a.dns {
+		out = append(out, r)
+	}
+	return out
 }
 
 func (a *Aggregator) Add(b *heronv1.FlowBatch, now time.Time) {
@@ -120,6 +160,9 @@ func (a *Aggregator) Add(b *heronv1.FlowBatch, now time.Time) {
 			a.rows[k] = r
 		}
 		r.cur.addFlow(f)
+		for _, d := range f.Dns {
+			a.addDNS(k, d, now)
+		}
 		r.TxTotal += f.TxBytes
 		r.RxTotal += f.RxBytes
 		if f.SrttUs > r.srttCur {
@@ -156,6 +199,21 @@ func (a *Aggregator) Tick(now time.Time) {
 			r.SrttUs, r.srttCur = r.srttCur, 0
 		}
 		r.Health = assess(r.window(healthWindow), r.SrttUs, r.PeerKind)
+	}
+	for k, r := range a.dns {
+		if now.Sub(r.LastSeen) > a.ttl {
+			delete(a.dns, k)
+			continue
+		}
+		r.Hist = append(r.Hist, r.cur)
+		if len(r.Hist) > histLen {
+			r.Hist = r.Hist[len(r.Hist)-histLen:]
+		}
+		// Lookups are sparse; a 10s average reads better than the last tick.
+		n := min(len(r.Hist), healthWindow)
+		r.QRate = float64(r.window(n).queries) / (float64(n) * secs)
+		r.cur = dnsSample{}
+		r.Health = assessDNS(r.window(healthWindow), r.SearchMiss, r.ServerKind)
 	}
 }
 

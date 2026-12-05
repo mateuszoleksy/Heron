@@ -97,6 +97,28 @@ message Flow {
   uint32 connect_timeouts = 15;
 
   uint32 srtt_us = 16;       // latest smoothed RTT (gauge, 0 = unknown)
+
+  // DNS lookups made over this flow (client side), per name and type.
+  repeated DNSStat dns = 17;
+}
+
+// DNSStat summarises one interval of lookups for one name and type.
+message DNSStat {
+  string name = 1;
+  string qtype = 2;          // "A", "AAAA", "SRV", ...
+  uint32 queries = 3;
+  uint32 noerror = 4;
+  uint32 nxdomain = 5;
+  uint32 servfail = 6;
+  uint32 other_errors = 7;   // REFUSED, FORMERR, ...
+  uint32 timeouts = 8;       // no answer within 5s
+  uint64 latency_ns_sum = 9; // over answered queries
+  uint64 latency_ns_max = 10;
+  // Answered queries by latency: <=1ms, <=5ms, <=20ms, <=100ms, <=500ms, >500ms
+  repeated uint32 latency_buckets = 11;
+  // NXDOMAIN here is an expected miss from the resolv.conf search path
+  // (e.g. api.example.com.shop.svc.cluster.local), not a failure.
+  bool search_miss = 12;
 }
 
 message FlowBatch {

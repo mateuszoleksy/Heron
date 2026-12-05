@@ -13,7 +13,12 @@ import (
 // Collector is only functional on Linux; this stub keeps the package building elsewhere.
 type Collector struct{}
 
-func NewCollector(string) (*Collector, error) {
+// Options configure what the collector captures.
+type Options struct {
+	DNS bool
+}
+
+func NewCollector(string, Options) (*Collector, error) {
 	return nil, errors.New("heron-agent requires Linux with eBPF and cgroup v2")
 }
 

@@ -33,6 +33,12 @@ A k9s-style terminal UI for Kubernetes network traffic, powered by eBPF.
   - connect latency from our SYN to the peer's SYN-ACK
   - *refused* connects: a RST received while our SYN is outstanding
   - connect *timeouts*: SYNs the agent sweeps after 10s without an answer
+- **DNS** is the one protocol Heron reads. For UDP port 53 the kernel copies
+  the first 256 bytes of each message (header and question) into a ring buffer,
+  and only on the client side: a pod's queries and the answers it gets back.
+  The agent matches each query to its answer by ID and records the result code
+  and latency. Queries without an answer after 5s count as timeouts. No other
+  payload is ever read, and `--dns=false` on the agent turns this off.
 - **Hub** (`cmd/heron-hub`): watches pods, services, nodes and
   EndpointSlices, connects to every agent pod, enriches flows (pod UID →
   `ns/name`, ClusterIP → `svc`, node IP → `node`, otherwise `ext`) and serves
@@ -86,8 +92,11 @@ first.
 | Trigger | What happens |
 |---|---|
 | pull request, push to `main` | gofmt, vet, `go test -race`, builds for Linux and macOS, manifests render (`ci.yml`) |
-| push to `main` | images `ghcr.io/mateuszoleksy/heron-{agent,hub}:main` and `:sha-<commit>`, for amd64 and arm64 (`release.yml`) |
-| tag `v1.2.3` | images `:1.2.3`, `:1.2`, `:latest`, plus a GitHub release with `heron` binaries for macOS and Linux (amd64 and arm64) and checksums |
+| push to `main` | images `ghcr.io/mateuszoleksy/heron-{agent,hub}:main`, `:latest` and `:sha-<commit>`, for amd64 and arm64 (`release.yml`) |
+| tag `v1.2.3` | images `:1.2.3` and `:1.2`, plus a GitHub release with `heron` binaries for macOS and Linux (amd64 and arm64) and checksums |
+
+Deploy any published tag with `make deploy-release TAG=sha-de68c77`
+(or `latest`, or `0.1.0`). The default is `main`.
 
 To cut a release from `main`:
 
@@ -114,6 +123,7 @@ produces every kind of flow Heron shows:
 | `:flows` | One row per conversation, with a 12s trend, RTT, retransmit % and resets. Rows are colored by health. |
 | `:svc` | Services with their client count, ready/total backends, traffic, connect latency and health. Services with no traffic are dimmed. |
 | `:problems` | Only unhealthy conversations, worst first. |
+| `:dns` | One row per pod, name and record type: queries/s, NXDOMAIN, failures, average and p99 latency. Press enter to open the pod. |
 
 Press **enter** to follow. On a flow it opens the peer: the peer's pod, or for
 a Service its clients plus its backends' inbound side. On a service it opens
@@ -122,6 +132,10 @@ show where you are. If a flow's peer is the service you're already looking at,
 enter opens the client pod instead. Following back to something already in the
 trail returns to it rather than adding a copy, so going around a cycle like
 `svc → pod → svc` doesn't keep growing the history.
+
+If Heron's own pods can't start, the header says why: for example
+`heron-hub-x: ImagePullBackOff (Back-off pulling image …)`, or
+"1 agent pod(s) not running". It also suggests the `:describe pod/…` command to run.
 
 The **detail pane** (`d`) floats over the table as an overlay, so the table always uses the full window height. It sits at the bottom and moves to the top when it would hide the selected row. It shows the selected flow from both ends:
 - For a pod peer: what the peer received compared with what we sent. A large
@@ -139,6 +153,16 @@ Health is judged over the last 10s.
 | `▲` warn | retransmits ≥1%, resets, RTT >50ms in-cluster (>300ms external), connect >200ms (>1s external) |
 | `✖` bad | retransmits ≥5%, refused connects or connect timeouts |
 
+DNS has its own rules:
+- `✖` bad: SERVFAIL, other errors or timeouts
+- `▲` warn: NXDOMAIN, or average latency above 50ms in-cluster (300ms to an external server)
+
+With Kubernetes' default `ndots:5`, a lookup of `api.example.com` first tries
+`api.example.com.<ns>.svc.cluster.local` and the other search domains, which
+all return NXDOMAIN. Those *search-path misses* are expected. They're shown
+dimmed with a `~` and never count as problems. An NXDOMAIN for
+`cart.shop.svc.cluster.local`, a Service that doesn't exist, does.
+
 ## Keys
 
 | Key | Action |
@@ -146,8 +170,10 @@ Health is judged over the last 10s.
 | `j`/`k`, `↑`/`↓`, `g`/`G`, `ctrl+d`/`ctrl+u` | navigate |
 | `enter` / `esc` | follow / back |
 | `d` | toggle the detail pane |
+| `D` / `y` / `l` | describe / YAML / logs for the selected row's pod (or the Service in `:svc`), using your kubeconfig. Describe is the real `kubectl describe` output. Logs show the last 200 lines of every container and follow new lines while you're at the bottom. Inside the viewer, `D` `y` `l` switch views of the same object, `r` reloads, `esc` closes, and it refreshes on its own. |
+| `:describe <what>`, `:yaml <what>`, `:logs <pod>` | any resource, written like for kubectl: `web-1`, `shop/web-1`, `deploy/web`, `deploy/shop/web`, `deployment web -n shop`, `node/worker-1` |
 | `/` | live filter, `esc` clears |
-| `:flows` `:svc` `:problems` | switch view |
+| `:flows` `:svc` `:problems` `:dns` | switch view |
 | `:ns <name>`, `:ns all` | namespace scope |
 | `T` `R` `N` `H` | sort by TX, RX, name, health (press again to reverse) |
 | `p` | pause |
@@ -169,7 +195,7 @@ Health is judged over the last 10s.
 ## Roadmap
 
 - Drops with kernel drop reasons (`skb/kfree_skb`)
-- DNS latency and errors
+- HTTP/1 request metrics (rate, errors, latency per route), opt-in per namespace
 - Server-side namespace filters and per-user RBAC (SubjectAccessReview) in the hub
 - Rewind: step back through a few minutes of history kept by the agents
 - Generate a NetworkPolicy from observed traffic

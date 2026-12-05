@@ -359,3 +359,243 @@ func selectSvc(t *testing.T, m tea.Model, name string) tea.Model {
 	t.Fatalf("service %q not found", name)
 	return m
 }
+
+func TestAssessDNS(t *testing.T) {
+	cases := []struct {
+		name       string
+		w          dnsSample
+		searchMiss bool
+		server     heronv1.EndpointKind
+		level      Level
+	}{
+		{"healthy", dnsSample{queries: 10, noerror: 10, latSum: 10 * uint64(time.Millisecond)}, false, kSvc, LevelOK},
+		{"expected search miss", dnsSample{queries: 5, nx: 5}, true, kSvc, LevelOK},
+		{"missing service", dnsSample{queries: 5, nx: 5}, false, kSvc, LevelWarn},
+		{"servfail", dnsSample{queries: 5, noerror: 4, servfail: 1}, false, kSvc, LevelBad},
+		{"timeouts", dnsSample{queries: 5, timeouts: 1}, false, kExt, LevelBad},
+		{"slow in cluster", dnsSample{queries: 2, noerror: 2, latSum: 200 * uint64(time.Millisecond)}, false, kSvc, LevelWarn},
+		{"same latency to the internet is fine", dnsSample{queries: 2, noerror: 2, latSum: 200 * uint64(time.Millisecond)}, false, kExt, LevelOK},
+	}
+	for _, c := range cases {
+		if h := assessDNS(c.w, c.searchMiss, c.server); h.Level != c.level {
+			t.Errorf("%s: level %v, want %v (%v)", c.name, h.Level, c.level, h.Reasons)
+		}
+	}
+}
+
+func TestDNSP99(t *testing.T) {
+	w := dnsSample{buckets: [dnsBuckets]uint32{98, 1, 0, 0, 1, 0}}
+	if label, _ := w.p99(); label != "≤5ms" {
+		t.Fatalf("p99 = %s, want ≤5ms", label)
+	}
+	w.buckets[4] = 5
+	if label, _ := w.p99(); label != "≤500ms" {
+		t.Fatalf("p99 = %s, want ≤500ms", label)
+	}
+}
+
+func TestDNSView(t *testing.T) {
+	now := time.Unix(3000, 0)
+	m0 := New(Header{Context: "t"})
+	m0.now = func() time.Time { return now }
+
+	lookup := flow("shop", "frontend", 50000, kSvc, "kube-system", "kube-dns", 53, 100, 200)
+	lookup.Protocol = 17
+	lookup.Dns = []*heronv1.DNSStat{
+		{Name: "cart.shop.svc.cluster.local", Qtype: "A", Queries: 4, Noerror: 4, LatencyNsSum: 2e6, LatencyBuckets: []uint32{4, 0, 0, 0, 0, 0}},
+		{Name: "api.example.com.shop.svc.cluster.local", Qtype: "A", Queries: 2, Nxdomain: 2, SearchMiss: true, LatencyBuckets: []uint32{2, 0, 0, 0, 0, 0}},
+		{Name: "flaky.example.org", Qtype: "A", Queries: 3, Noerror: 1, Servfail: 2, LatencyBuckets: []uint32{0, 0, 0, 3, 0, 0}},
+	}
+	var m tea.Model = update(m0,
+		tea.WindowSizeMsg{Width: 170, Height: 40},
+		tickMsg(now),
+		BatchMsg{Batch: &heronv1.FlowBatch{Flows: []*heronv1.Flow{lookup}}},
+		tickMsg(now.Add(time.Second)),
+	)
+
+	// The DNS failures make the flow itself a problem.
+	if v := view(update(m, command("problems")...)); !strings.Contains(v, "svc/kube-system/kube-dns") || !strings.Contains(v, "dns failures") {
+		t.Fatalf("SERVFAIL should surface in :problems:\n%s", v)
+	}
+
+	m = update(m, command("dns")...)
+	v := view(m)
+	for _, want := range []string{"dns [3]", "cart.shop.svc.cluster.local", "flaky.example.org", "2~"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf(":dns view missing %q:\n%s", want, v)
+		}
+	}
+
+	// Health order puts the SERVFAIL name first; enter goes to the pod.
+	m = update(m, key("H"), key("g"))
+	mm := m.(Model)
+	if r := mm.selectedDNS(); r == nil || r.Name != "flaky.example.org" || r.Health.Level != LevelBad {
+		t.Fatalf("expected flaky.example.org selected and bad, got %+v", r)
+	}
+	if v := view(m); !strings.Contains(v, "SERVFAIL 2") {
+		t.Fatalf("detail pane should break down result codes:\n%s", v)
+	}
+	m = update(m, key("enter"))
+	if f := m.(Model).nav.focus; f != (focus{kind: focusPod, ns: "shop", name: "frontend"}) {
+		t.Fatalf("enter should open the pod, got %v", f)
+	}
+}
+
+func TestBatchedKeysOpenThePrompt(t *testing.T) {
+	m := testModel(t)
+	// ":dns" arriving as one key message, then enter.
+	m = update(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(":dns")}, key("enter"))
+	if v := m.(Model).nav.view; v != viewDNS {
+		t.Fatalf("view = %v, want dns", v)
+	}
+}
+
+func inspectModel(t *testing.T) tea.Model {
+	t.Helper()
+	now := time.Unix(4000, 0)
+	m0 := New(Header{Context: "t"}).WithInspector(DemoInspector{})
+	m0.now = func() time.Time { return now }
+	var m tea.Model = update(m0, tea.WindowSizeMsg{Width: 160, Height: 40}, ServicesMsg{demoServices}, tickMsg(now))
+	now = now.Add(time.Second)
+	return update(m, BatchMsg{&heronv1.FlowBatch{Flows: demoBatch(0)}}, tickMsg(now))
+}
+
+// run executes a command and feeds its message back, like the tea runtime.
+// Timers (ticks, cursor blink) would block, so commands get a short deadline.
+func run(m tea.Model, cmd tea.Cmd) tea.Model {
+	if cmd == nil {
+		return m
+	}
+	done := make(chan tea.Msg, 1)
+	go func() { done <- cmd() }()
+	var msg tea.Msg
+	select {
+	case msg = <-done:
+	case <-time.After(50 * time.Millisecond):
+		return m
+	}
+	switch msg := msg.(type) {
+	case nil, tickMsg:
+	case tea.BatchMsg:
+		for _, c := range msg {
+			m = run(m, c)
+		}
+	default:
+		m, _ = m.Update(msg)
+	}
+	return m
+}
+
+// press sends keys and runs the commands they return.
+func press(m tea.Model, msgs ...tea.Msg) tea.Model {
+	for _, msg := range msgs {
+		var cmd tea.Cmd
+		m, cmd = m.Update(msg)
+		m = run(m, cmd)
+	}
+	return m
+}
+
+func TestDescribeYAMLLogsFromSelection(t *testing.T) {
+	// :svc → cart, D describes the Service itself.
+	m := update(inspectModel(t), command("svc")...)
+	m = press(selectSvc(t, m, "cart"), key("D"))
+	if v := view(m); !strings.Contains(v, "describe service/shop/cart") || !strings.Contains(v, "Selector:") {
+		t.Fatalf("D on a service should describe it:\n%s", v)
+	}
+	// y switches to YAML of the same object; l is refused for a Service.
+	m = press(m, key("y"))
+	if v := view(m); !strings.Contains(v, "yaml service/shop/cart") || !strings.Contains(v, "kind: Service") {
+		t.Fatalf("y should show YAML:\n%s", v)
+	}
+	m = press(m, key("l"))
+	if v := view(m); !strings.Contains(v, "yaml service/shop/cart") {
+		t.Fatalf("logs on a Service should be refused, viewer unchanged:\n%s", v)
+	}
+	m = press(m, key("esc"))
+	if m.(Model).viewer != nil {
+		t.Fatal("esc should close the viewer")
+	}
+
+	// From a flow row, l shows the pod's logs, following the newest line.
+	m = press(update(m, command("flows")...), key("l"))
+	v := view(m)
+	if !strings.Contains(v, "logs pod/") || !strings.Contains(v, "INFO") {
+		t.Fatalf("l on a flow should show the pod's logs:\n%s", v)
+	}
+	if !m.(Model).viewer.follow {
+		t.Fatal("logs should follow by default")
+	}
+	m = press(m, key("k"))
+	if m.(Model).viewer.follow {
+		t.Fatal("scrolling up should stop following")
+	}
+	m = press(m, key("G"))
+	if !m.(Model).viewer.follow {
+		t.Fatal("G should resume following")
+	}
+}
+
+func TestDescribeCommand(t *testing.T) {
+	m := press(inspectModel(t), command("describe pod/shop/cart-6b7f8-w4m1s")...)
+	v := view(m)
+	for _, want := range []string{"describe pod/shop/cart-6b7f8-w4m1s", "ImagePullBackOff", "v2.4.0-rc1"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf(":describe missing %q:\n%s", want, v)
+		}
+	}
+	// Logs of a pod that never started explain why.
+	m = press(m, key("l"))
+	if v := view(m); !strings.Contains(v, "waiting to start") {
+		t.Fatalf("logs of a broken pod should show the error:\n%s", v)
+	}
+
+	// Without a cluster connection there's nothing to inspect.
+	plain := update(testModel(t), key("D"))
+	if plain.(Model).viewer != nil || !strings.Contains(view(plain), "needs a cluster") {
+		t.Fatalf("D without an inspector should explain itself:\n%s", view(plain))
+	}
+}
+
+func TestParseRef(t *testing.T) {
+	cases := []struct {
+		args          []string
+		res, ns, name string
+	}{
+		{[]string{"web-1"}, "pod", "cur", "web-1"},
+		{[]string{"shop/web-1"}, "pod", "shop", "web-1"},
+		{[]string{"deploy/web"}, "deploy", "cur", "web"},
+		{[]string{"deploy/shop/web"}, "deploy", "shop", "web"},
+		{[]string{"deployment", "web", "-n", "shop"}, "deployment", "shop", "web"},
+		{[]string{"svc", "shop/cart"}, "svc", "shop", "cart"},
+		{[]string{"node/worker-1"}, "node", "", "worker-1"},            // cluster-scoped
+		{[]string{"-n", "x", "deploy/shop/web"}, "deploy", "x", "web"}, // -n wins
+	}
+	for _, c := range cases {
+		ref, err := parseRef(c.args, "cur")
+		if err != nil || ref.Resource != c.res || ref.Namespace != c.ns || ref.Name != c.name {
+			t.Errorf("parseRef(%v) = %+v, %v; want %s %s/%s", c.args, ref, err, c.res, c.ns, c.name)
+		}
+	}
+	if _, err := parseRef(nil, "cur"); err == nil {
+		t.Error("no arguments should be an error")
+	}
+}
+
+func TestDescribeOpensAtTheBottom(t *testing.T) {
+	m := update(inspectModel(t), tea.WindowSizeMsg{Width: 160, Height: 20}) // shorter than the describe text
+	m = press(m, command("describe pod/shop/cart-6b7f8-w4m1s")...)
+	v := view(m)
+	if !strings.Contains(v, "Error: ImagePullBackOff") || strings.Contains(v, "Priority:") {
+		t.Fatalf("describe should open at the bottom (events), not the top:\n%s", v)
+	}
+	m = press(m, key("g"))
+	if v := view(m); !strings.Contains(v, "Priority:") {
+		t.Fatalf("g should go to the top:\n%s", v)
+	}
+	// YAML reads top-down.
+	m = press(m, key("y"))
+	if v := view(m); !strings.Contains(v, "apiVersion:") {
+		t.Fatalf("yaml should open at the top:\n%s", v)
+	}
+}

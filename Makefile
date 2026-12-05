@@ -62,9 +62,14 @@ images:
 deploy:
 	kubectl apply -k deploy/dev
 
-## deploy-release: install the published GHCR images (tag :main)
+## deploy-release: install published GHCR images, e.g. TAG=latest, TAG=sha-de68c77, TAG=0.1.0
+TAG ?= main
 deploy-release:
-	kubectl apply -k deploy/base
+	kubectl kustomize deploy/base \
+		| sed -E 's#(ghcr.io/mateuszoleksy/heron-(agent|hub)):main#\1:$(TAG)#' \
+		| kubectl apply -f -
+	kubectl -n heron rollout status daemonset/heron-agent --timeout=120s
+	kubectl -n heron rollout status deployment/heron-hub --timeout=120s
 
 ## redeploy: rebuild images and restart the pods so they pick them up
 ## (the :dev tag doesn't change, so a plain apply would keep the old pods)

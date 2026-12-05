@@ -13,6 +13,16 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type heronDnsEvent struct {
+	_      structs.HostLayout
+	Key    heronFlowKey
+	TsNs   uint64
+	Len    uint16
+	Egress uint8
+	Pad    [5]uint8
+	Data   [256]uint8
+}
+
 type heronFlowKey struct {
 	_          structs.HostLayout
 	CgroupId   uint64
@@ -49,11 +59,14 @@ type heronFlowStats struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	heronMapFlows         = "flows"
-	heronMapPodCgroups    = "pod_cgroups"
-	heronMapSynStart      = "syn_start"
-	heronProgHeronEgress  = "heron_egress"
-	heronProgHeronIngress = "heron_ingress"
+	heronMapDnsEvents      = "dns_events"
+	heronMapFlows          = "flows"
+	heronMapPodCgroups     = "pod_cgroups"
+	heronMapSynStart       = "syn_start"
+	heronProgHeronEgress   = "heron_egress"
+	heronProgHeronIngress  = "heron_ingress"
+	heronVarCaptureDns     = "capture_dns"
+	heronVarUnusedDnsEvent = "unused_dns_event"
 )
 
 // loadHeron returns the embedded CollectionSpec for heron.
@@ -106,6 +119,7 @@ type heronProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type heronMapSpecs struct {
+	DnsEvents  *ebpf.MapSpec `ebpf:"dns_events"`
 	Flows      *ebpf.MapSpec `ebpf:"flows"`
 	PodCgroups *ebpf.MapSpec `ebpf:"pod_cgroups"`
 	SynStart   *ebpf.MapSpec `ebpf:"syn_start"`
@@ -115,6 +129,8 @@ type heronMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type heronVariableSpecs struct {
+	CaptureDns     *ebpf.VariableSpec `ebpf:"capture_dns"`
+	UnusedDnsEvent *ebpf.VariableSpec `ebpf:"unused_dns_event"`
 }
 
 // heronObjects contains all objects after they have been loaded into the kernel.
@@ -137,6 +153,7 @@ func (o *heronObjects) Close() error {
 //
 // It can be passed to loadHeronObjects or ebpf.CollectionSpec.LoadAndAssign.
 type heronMaps struct {
+	DnsEvents  *ebpf.Map `ebpf:"dns_events"`
 	Flows      *ebpf.Map `ebpf:"flows"`
 	PodCgroups *ebpf.Map `ebpf:"pod_cgroups"`
 	SynStart   *ebpf.Map `ebpf:"syn_start"`
@@ -144,6 +161,7 @@ type heronMaps struct {
 
 func (m *heronMaps) Close() error {
 	return _HeronClose(
+		m.DnsEvents,
 		m.Flows,
 		m.PodCgroups,
 		m.SynStart,
@@ -154,6 +172,8 @@ func (m *heronMaps) Close() error {
 //
 // It can be passed to loadHeronObjects or ebpf.CollectionSpec.LoadAndAssign.
 type heronVariables struct {
+	CaptureDns     *ebpf.Variable `ebpf:"capture_dns"`
+	UnusedDnsEvent *ebpf.Variable `ebpf:"unused_dns_event"`
 }
 
 // heronPrograms contains all programs after they have been loaded into the kernel.
