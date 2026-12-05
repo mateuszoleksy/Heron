@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l cmd internal)" || (gofmt -l cmd internal; exit 1)
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -race ./...
+      - name: build (linux + macOS)
+        run: |
+          go build ./...
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/heron
+      - name: manifests render
+        run: |
+          kubectl kustomize deploy/base > /dev/null
+          kubectl kustomize deploy/dev > /dev/null

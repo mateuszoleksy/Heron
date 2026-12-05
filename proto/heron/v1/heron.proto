@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package heron.v1;
+
+option go_package = "github.com/mateuszoleksy/heron/gen/heron/v1;heronv1";
+
+// AgentService runs on every node (DaemonSet). It streams per-interval flow
+// deltas observed by the eBPF programs for pods on that node.
+service AgentService {
+  rpc StreamFlows(StreamFlowsRequest) returns (stream FlowBatch);
+}
+
+// HubService is the single entry point for clients. It fans in all agents,
+// enriches flows with Kubernetes metadata and fans out to subscribers.
+service HubService {
+  rpc Subscribe(SubscribeRequest) returns (stream FlowBatch);
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+}
+
+message StreamFlowsRequest {}
+
+message SubscribeRequest {
+  // Only flows touching these namespaces (local or remote side). Empty = all.
+  repeated string namespaces = 1;
+}
+
+message ListAgentsRequest {}
+
+message ListAgentsResponse {
+  repeated AgentStatus agents = 1;
+}
+
+message ListServicesRequest {}
+
+message ListServicesResponse {
+  repeated ServiceInfo services = 1;
+}
+
+message ServiceInfo {
+  string namespace = 1;
+  string name = 2;
+  repeated string cluster_ips = 3;
+  repeated uint32 ports = 4;
+  repeated Backend backends = 5;
+}
+
+message Backend {
+  string pod = 1; // same namespace as the service
+  string node = 2;
+  bool ready = 3;
+}
+
+message AgentStatus {
+  string node = 1;
+  string address = 2;
+  bool connected = 3;
+  string error = 4;
+}
+
+enum EndpointKind {
+  ENDPOINT_KIND_UNSPECIFIED = 0;
+  ENDPOINT_KIND_POD = 1;
+  ENDPOINT_KIND_SERVICE = 2;
+  ENDPOINT_KIND_NODE = 3;
+  ENDPOINT_KIND_EXTERNAL = 4;
+}
+
+message Endpoint {
+  string ip = 1;
+  uint32 port = 2;
+  EndpointKind kind = 3;
+  string namespace = 4;
+  string name = 5;    // pod, service or node name
+  string pod_uid = 6; // set by the agent for the local side
+}
+
+message Flow {
+  Endpoint local = 1;  // always a pod on the reporting node
+  Endpoint remote = 2;
+  uint32 protocol = 3; // IANA protocol number (6 = TCP, 17 = UDP)
+
+  // Deltas for this interval.
+  uint64 tx_bytes = 4;
+  uint64 rx_bytes = 5;
+  uint64 tx_packets = 6;
+  uint64 rx_packets = 7;
+
+  // TCP health, deltas for this interval.
+  uint32 retransmits = 8;
+  uint32 data_segs_out = 9;  // denominator for the retransmit ratio
+  uint32 resets_sent = 10;
+  uint32 resets_received = 11;
+  uint32 connects = 12;      // handshakes initiated locally that completed
+  uint64 connect_latency_ns_sum = 13;
+  uint32 connect_refused = 14;
+  uint32 connect_timeouts = 15;
+
+  uint32 srtt_us = 16;       // latest smoothed RTT (gauge, 0 = unknown)
+}
+
+message FlowBatch {
+  string node = 1;
+  int64 timestamp_unix_nano = 2;
+  int64 interval_nano = 3;
+  repeated Flow flows = 4;
+}

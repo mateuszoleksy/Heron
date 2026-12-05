@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: heron
+  labels:
+    # The agent is privileged (eBPF + host cgroup fs).
+    pod-security.kubernetes.io/enforce: privileged

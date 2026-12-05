@@ -1,0 +1,21 @@
+# Local development: images built by `make images`, never pulled.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+images:
+  - name: ghcr.io/mateuszoleksy/heron-agent
+    newTag: dev
+  - name: ghcr.io/mateuszoleksy/heron-hub
+    newTag: dev
+patches:
+  - target: { kind: DaemonSet, name: heron-agent }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
+  - target: { kind: Deployment, name: heron-hub }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent

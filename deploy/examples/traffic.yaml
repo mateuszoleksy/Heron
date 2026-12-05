@@ -1,0 +1,229 @@
+# Demo workload that exercises every part of Heron.
+#   kubectl apply -f deploy/examples/traffic.yaml    (or: make traffic)
+#   kubectl delete -f deploy/examples/traffic.yaml   (or: make traffic-down)
+#
+# What you should see in Heron:
+#   client      → svc/web        steady HTTP + a 5MB download every 10s (big TX/RX)
+#   web-*       ← client         the backend side; 2 replicas share the load (detail pane)
+#   cache-user  → svc/redis      small, chatty Redis traffic
+#   client      → ext            HTTPS to the internet every 15s
+#   everyone    → svc/kube-dns   DNS lookups
+#   broken      → svc/web-wrong  ✖ "refused": the Service points at a port nginx doesn't listen on
+#   broken      → svc/locked     ✖ "connect timeouts": a NetworkPolicy silently drops SYNs
+#                                (needs a CNI that enforces NetworkPolicy; k3s does)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: heron-demo
+---
+# ---- web: nginx serving a small page and a 5MB file -----------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: heron-demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      initContainers:
+        - name: content
+          image: busybox:1.36
+          command: ["sh", "-c", "echo hello from $(hostname) > /html/index.html && dd if=/dev/urandom of=/html/big.bin bs=1M count=5"]
+          volumeMounts:
+            - { name: html, mountPath: /html }
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - { name: html, mountPath: /usr/share/nginx/html }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+      volumes:
+        - name: html
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: heron-demo
+spec:
+  selector: { app: web }
+  ports:
+    - { port: 80, targetPort: 80 }
+---
+# Same pods, wrong targetPort: the pod's kernel answers SYNs with RST.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-wrong
+  namespace: heron-demo
+spec:
+  selector: { app: web }
+  ports:
+    - { port: 80, targetPort: 8081 }
+---
+# ---- redis -----------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: heron-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: redis }
+  template:
+    metadata:
+      labels: { app: redis }
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: heron-demo
+spec:
+  selector: { app: redis }
+  ports:
+    - { port: 6379, targetPort: 6379 }
+---
+# ---- locked: a server nobody may reach (NetworkPolicy drops everything) ------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: locked
+  namespace: heron-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: locked }
+  template:
+    metadata:
+      labels: { app: locked }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: locked
+  namespace: heron-demo
+spec:
+  selector: { app: locked }
+  ports:
+    - { port: 80, targetPort: 80 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: locked-deny-all
+  namespace: heron-demo
+spec:
+  podSelector:
+    matchLabels: { app: locked }
+  policyTypes: ["Ingress"]
+  ingress: []
+---
+# ---- clients -----------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client
+  namespace: heron-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: client }
+  template:
+    metadata:
+      labels: { app: client }
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              i=0
+              while true; do
+                curl -s -o /dev/null http://web/
+                [ $((i % 20)) -eq 0 ] && curl -s -o /dev/null http://web/big.bin
+                [ $((i % 30)) -eq 0 ] && curl -s -o /dev/null --max-time 5 https://example.com/
+                i=$((i + 1))
+                sleep 0.5
+              done
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache-user
+  namespace: heron-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: cache-user }
+  template:
+    metadata:
+      labels: { app: cache-user }
+    spec:
+      containers:
+        - name: redis-cli
+          image: redis:7-alpine
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                redis-cli -h redis SET greeting "$(date)" > /dev/null
+                redis-cli -h redis GET greeting > /dev/null
+                sleep 1
+              done
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broken
+  namespace: heron-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: broken }
+  template:
+    metadata:
+      labels: { app: broken }
+    spec:
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                curl -s -o /dev/null --max-time 2 http://web-wrong/   # refused (RST)
+                curl -s -o /dev/null --max-time 12 http://locked/     # SYN dropped -> timeout
+                sleep 3
+              done
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }

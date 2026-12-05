@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heron-hub
+  labels: { app.kubernetes.io/name: heron-hub, app.kubernetes.io/part-of: heron }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: heron-hub }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: heron-hub, app.kubernetes.io/part-of: heron }
+    spec:
+      serviceAccountName: heron-hub
+      containers:
+        - name: hub
+          image: ghcr.io/mateuszoleksy/heron-hub
+          imagePullPolicy: Always
+          args: ["--listen=:9090"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          ports:
+            - { name: grpc, containerPort: 9090 }
+          readinessProbe:
+            tcpSocket: { port: grpc }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: heron-hub
+  labels: { app.kubernetes.io/name: heron-hub, app.kubernetes.io/part-of: heron }
+spec:
+  selector: { app.kubernetes.io/name: heron-hub }
+  ports:
+    - { name: grpc, port: 9090, targetPort: grpc }

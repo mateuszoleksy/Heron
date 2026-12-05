@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: heron-agent
+  labels: { app.kubernetes.io/name: heron-agent, app.kubernetes.io/part-of: heron }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: heron-agent }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: heron-agent, app.kubernetes.io/part-of: heron }
+    spec:
+      serviceAccountName: heron-agent
+      automountServiceAccountToken: false
+      tolerations:
+        - operator: Exists # observe every node, including control plane
+      containers:
+        - name: agent
+          image: ghcr.io/mateuszoleksy/heron-agent
+          imagePullPolicy: Always
+          args: ["--listen=:9091", "--cgroup-root=/host/sys/fs/cgroup"]
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          ports:
+            - { name: grpc, containerPort: 9091 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            # MVP: privileged for simplicity. Target: CAP_BPF, CAP_PERFMON,
+            # CAP_NET_ADMIN, CAP_SYS_ADMIN (cgroup attach) only.
+            privileged: true
+          volumeMounts:
+            - { name: cgroup, mountPath: /host/sys/fs/cgroup, readOnly: true }
+      volumes:
+        - name: cgroup
+          hostPath: { path: /sys/fs/cgroup, type: Directory }

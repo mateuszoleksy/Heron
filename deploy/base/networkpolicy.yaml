@@ -1,0 +1,15 @@
+# Agents expose unauthenticated gRPC; only the hub may connect to them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: heron-agent
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: heron-agent }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: heron-hub }
+      ports:
+        - { port: 9091, protocol: TCP }
