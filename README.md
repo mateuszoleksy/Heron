@@ -196,14 +196,3 @@ dimmed with a `~` and never count as problems. An NXDOMAIN for
 | `internal/hub` | enrichment, agent pool, subscriptions |
 | `internal/tui` | Bubble Tea model, aggregation, demo source |
 | `deploy/base` | manifests using the GHCR images; `deploy/dev` overlays them with the local `:dev` images |
-
-## Roadmap
-
-- Drops with kernel drop reasons (`skb/kfree_skb`)
-- HTTP/1 request metrics (rate, errors, latency per route), opt-in per namespace
-- Server-side namespace filters and per-user RBAC (SubjectAccessReview) in the hub
-- Rewind: step back through a few minutes of history kept by the agents
-- Generate a NetworkPolicy from observed traffic
-- A k9s plugin to open Heron scoped to the selected pod
-- Server-side RST for connections to closed ports (sent by the kernel's control socket, so not attributed to a pod yet)
-- Narrower capabilities instead of `privileged`
