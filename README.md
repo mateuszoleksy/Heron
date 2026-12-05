@@ -19,6 +19,11 @@ A k9s-style terminal UI for Kubernetes network traffic, powered by eBPF.
  └─────────────────┘
 ```
 
+## Demo
+
+<img width="1710" height="915" alt="image" src="https://github.com/user-attachments/assets/400ec7cc-2539-4f35-a5ee-93e017abf497" />
+
+
 ## How it works
 
 - **Agent** (`cmd/heron-agent`): attaches two `cgroup_skb` programs to the
