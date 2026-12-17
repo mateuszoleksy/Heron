@@ -84,13 +84,3 @@ On kind, load the `:dev` images with `kind load docker-image` first.
 
 Releases: pushing to `main` publishes `:main` images to GHCR; pushing a tag
 `vX.Y.Z` publishes versioned images and a GitHub release with binaries.
-
-## Roadmap
-
-- Packet drops with kernel drop reasons
-- Opt-in HTTP/1 metrics
-- Per-user RBAC in the hub
-- Rewind through recent history
-- Generate NetworkPolicies from observed traffic
-- k9s plugin
-- Narrower capabilities instead of `privileged`
